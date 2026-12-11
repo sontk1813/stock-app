@@ -5572,6 +5572,7 @@
       lastSourceCanvas: null,
       lastIsFullPhoto: false,
       lastRotationDeg: 0,
+      lastDetectedQty: 0,
       docImage: null,
       docParsedCandidates: []
     };
@@ -5579,19 +5580,42 @@
     const LABEL_NOISE_WORDS = new Set([
       "CORPORATION", "LIQUID", "FILTER", "SYSTEM", "MADE", "IN", "KOREA", "JAPAN",
       "TEL", "FAX", "WWW", "COM", "PLEASE", "REMOVE", "THIS", "LABEL", "BEFORE", "USING", "AND", "KEEP",
-      "MANUFACTURED", "UNDER", "QUALITY", "CONTROL", "BY", "LIMITED", "LTD", "INC", "CO", "CORP"
+      "MANUFACTURED", "UNDER", "QUALITY", "CONTROL", "BY", "LIMITED", "LTD", "INC", "CO", "CORP",
+      "QTY", "QUANTITY", "PART", "MODEL", "ITEM", "CODE", "NAME", "SPEC", "LOT", "DATE", "PCS", "BOX"
     ]);
 
+    // 전각/긴 대시(－, —, –) 및 하이픈 주변 공백을 표준 하이픈으로 결합 ("ABC001 - 3" → "ABC001-3")
+    function rejoinSpacedHyphens(rawText) {
+      return String(rawText || "")
+        .replace(/[–—−－﹣]/g, "-")
+        .replace(/([A-Za-z0-9])\s*-\s*([A-Za-z0-9])/g, "$1-$2")
+        .replace(/([A-Za-z0-9])\s*-\s*([A-Za-z0-9])/g, "$1-$2");
+    }
+
+    function isQuantityToken(tok) {
+      return /^\d+(?:\.\d+)?(?:EA|PCS|PC|BOX|CT|CTN|SET|KG|G|MM|CM|ML|L)$/i.test(String(tok || "").trim());
+    }
+
+    // 라벨에 "Q'ty : 25EA" / "QTY 25" 등이 함께 찍혀 있으면 수량 자동 추출
+    function extractLabelQty(rawText) {
+      const text = String(rawText || "");
+      const m1 = text.match(/q['’`]?ty\s*[:：\-]?\s*(\d{1,5})\b/i);
+      if (m1) return Number(m1[1]) || 0;
+      const m2 = text.match(/\b(\d{1,5})\s*(?:EA|PCS|PC|BOX|CT|CTN|SET)\b/i);
+      if (m2) return Number(m2[1]) || 0;
+      return 0;
+    }
+
     function extractProductCodeCandidates(rawText) {
-      const text = String(rawText || "").replace(/[|[\]{}()<>]/g, " ");
+      const text = rejoinSpacedHyphens(rawText).replace(/[|[\]{}()<>:]/g, " ");
       const found = [];
       const seen = new Set();
       const pushTok = (tok) => {
         const clean = tok.trim().replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+        if (!clean || isQuantityToken(clean)) return;
         const norm = normalizeCode(clean);
         if (norm.length < 4) return;
         if (LABEL_NOISE_WORDS.has(norm)) return;
-        // 전화번호 패턴 제외 (+81, +82, 010 등 순수 긴 숫자 나열만 제외하되 7자리 품번은 허용)
         if (/^(81|82)\d{7,}$/.test(norm)) return;
         if (!seen.has(norm)) {
           seen.add(norm);
@@ -5599,15 +5623,18 @@
         }
       };
 
-      // 1순위: 하이픈 포함 모델코드 패턴 (예: AB-10-CD-01, R-50-PP-11-PS)
-      const hyphenMatches = text.match(/[A-Za-z0-9]{1,6}(?:-[A-Za-z0-9]{1,8}){1,5}/g) || [];
+      // 1순위: 하이픈 포함 모델코드 패턴 (예: ABC001-3, AB-10-CD-01, R-50-PP-11-PS)
+      const hyphenMatches = text.match(/[A-Za-z0-9]{1,10}(?:-[A-Za-z0-9]{1,8}){1,5}/g) || [];
+      hyphenMatches.forEach((m) => {
+        if (/[A-Za-z]/.test(m) && /\d/.test(m)) pushTok(m);
+      });
       hyphenMatches.forEach(pushTok);
 
-      // 2순위: 영문+숫자 혼합 코드 (예: K030AO, K009AA, 6204ZZ, M200PRO)
-      const tokens = text.split(/[\s,;:]+/).filter(Boolean);
+      // 2순위: 영문+숫자 혼합 코드 (예: ABC001, K030AO, K009AA, 6204ZZ, M200PRO)
+      const tokens = text.split(/[\s,;]+/).filter(Boolean);
       tokens.forEach((tk) => {
         const clean = tk.replace(/^[^A-Za-z0-9\-_.]+|[^A-Za-z0-9\-_.]+$/g, "");
-        if (/[A-Za-z]/.test(clean) && /\d/.test(clean)) pushTok(clean);
+        if (!isQuantityToken(clean) && /[A-Za-z]/.test(clean) && /\d/.test(clean)) pushTok(clean);
       });
 
       // 3순위: 5~10자리 숫자 품번 (예: 0001613)
@@ -5622,8 +5649,13 @@
     }
 
     function hasStrongProductCodePattern(rawText) {
-      const text = String(rawText || "");
-      return /[A-Za-z]{1,4}-\d{1,4}-[A-Za-z0-9]{1,6}/i.test(text) || /[A-Za-z]\d{2,5}[A-Za-z]{1,4}/i.test(text);
+      const text = rejoinSpacedHyphens(rawText);
+      const cands = extractProductCodeCandidates(text);
+      return cands.some((c) =>
+        (/[A-Za-z0-9]{2,10}-[A-Za-z0-9]{1,8}/.test(c) && /\d/.test(c)) ||
+        (/[A-Za-z]{2,6}\d{2,6}/.test(c) && !isQuantityToken(c)) ||
+        /[A-Za-z]\d{2,5}[A-Za-z]{1,4}/.test(c)
+      );
     }
 
     function playScanBeep(success = true) {
@@ -5895,7 +5927,7 @@
         const qx = new Int32Array(targetW * targetH);
         const qy = new Int32Array(targetW * targetH);
         const ptsIdx = new Int32Array(targetW * targetH);
-        const maxCompW = Math.round(targetW * (isFullPhoto ? 0.25 : 0.24));
+        const maxCompW = Math.round(targetW * (isFullPhoto ? 0.25 : 0.28));
         const maxCompH = Math.round(targetH * (isFullPhoto ? 0.35 : 0.78));
 
         for (let y = 0; y < targetH; y++) {
@@ -5937,9 +5969,10 @@
 
             const cw = maxX - minX + 1;
             const ch = maxY - minY + 1;
-            const isThinBorderLine = (cw > 65 && ch <= 6) || (ch > 65 && cw <= 6);
-            // 미세 노이즈(<10px) 및 거대한 테두리 박스 제거 (하이픈 '-'은 cw<=40이므로 안전하게 보존)
-            if (pCount >= 10 && cw <= maxCompW && ch <= maxCompH && !isThinBorderLine) {
+            const isThinBorderLine = (cw > targetW * 0.28 && ch <= 8) || (ch > targetH * 0.65 && cw <= 10);
+            const touchesEdgeShadow = (minX === 0 || maxX === targetW - 1 || minY === 0 || maxY === targetH - 1) && (ch > targetH * 0.45 || cw > targetW * 0.45);
+            // 미세 노이즈(<14px), 거대한 사각 테두리, 박스 외곽 그림자 제거 (긴 대시 '－'는 폭이 28% 이하이므로 안전 보존)
+            if (pCount >= 14 && cw <= maxCompW && ch <= maxCompH && !isThinBorderLine && !touchesEdgeShadow) {
               for (let k = 0; k < pCount; k++) clean[ptsIdx[k]] = 1;
             }
           }
@@ -6210,11 +6243,11 @@
           progressEl.textContent = msg;
         });
 
-        // 실시간 1줄 ROI는 PSM 7(단일 행), 전체 라벨 사진은 PSM 11(로고·박스 혼재 라벨용)
-        const psm = isFullPhoto ? "11" : "7";
+        // 실시간 ROI는 PSM 6(1줄~3줄 모두 안정 처리!), 전체 라벨 사진은 PSM 11(로고·박스 혼재 라벨용)
+        const psm = isFullPhoto ? "11" : "6";
         try {
           await worker.setParameters({
-            tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_./ ",
+            tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_./:' ",
             tessedit_pageseg_mode: psm
           });
         } catch (paramErr) {}
@@ -6224,7 +6257,7 @@
           ? [forcedDeg]
           : (isFullPhoto ? [0, 270, 90] : [0]);
 
-        let bestResult = { text: "", displayCode: "", score: -1, matchScore: 0, canvas: null, deg: 0 };
+        let bestResult = { text: "", displayCode: "", detectedQty: 0, score: -1, matchScore: 0, canvas: null, deg: 0 };
 
         for (let i = 0; i < anglesToTry.length; i++) {
           const deg = anglesToTry[i];
@@ -6243,38 +6276,44 @@
           const { data } = await worker.recognize(processed);
           const rawText = (data?.text || "").replace(/\s+/g, " ").trim();
           const extracted = extractProductCodeCandidates(rawText);
-          const displayCode = extracted[0] || rawText;
-          const matches = findTopOcrMatches(rawText, OcrEngine.mode, 1);
+          const displayCode = extracted[0] || rejoinSpacedHyphens(rawText);
+          const detectedQty = extractLabelQty(rawText);
+          const matches = findTopOcrMatches(displayCode || rawText, OcrEngine.mode, 1);
           const matchScore = matches[0]?.score || 0;
           const patternBonus = hasStrongProductCodePattern(rawText) ? 20 : 0;
           const totalScore = matchScore + patternBonus + (extracted.length > 0 ? 5 : 0);
 
           if (totalScore > bestResult.score) {
-            bestResult = { text: rawText, displayCode, score: totalScore, matchScore, canvas: processed, deg };
+            bestResult = { text: rawText, displayCode, detectedQty, score: totalScore, matchScore, canvas: processed, deg };
           }
 
-          if (matchScore >= 82 || (hasStrongProductCodePattern(rawText) && matchScore >= 65)) {
+          if (matchScore >= 82 || (hasStrongProductCodePattern(rawText) && (matchScore >= 65 || state.items.length === 0))) {
             break;
           }
         }
 
-        // 단일 행 실시간 스캔에서 결과가 약하면 소프트 그레이스케일 + PSM 6으로 1회 자동 재시도
-        if (!isFullPhoto && bestResult.matchScore < 72 && hc) {
-          progressEl.textContent = "보정 재인식 중...";
+        // 결과가 약하면 소프트 그레이스케일 + PSM 6 (종이/박스 라벨 최강 모드)로 1회 자동 재시도
+        if (bestResult.matchScore < 75 && hc) {
+          progressEl.textContent = "고정밀 재인식 중...";
           const rotRaw = rotateCanvas(rawCanvas, bestResult.deg);
-          const softCanvas = preprocessCanvasForOcr(rotRaw, 0, 0, rotRaw.width, rotRaw.height, false, false);
+          const softCanvas = preprocessCanvasForOcr(rotRaw, 0, 0, rotRaw.width, rotRaw.height, false, isFullPhoto);
           try { await worker.setParameters({ tessedit_pageseg_mode: "6" }); } catch (e) {}
           const { data } = await worker.recognize(softCanvas);
           const rawText = (data?.text || "").replace(/\s+/g, " ").trim();
           const extracted = extractProductCodeCandidates(rawText);
-          const matches = findTopOcrMatches(rawText, OcrEngine.mode, 1);
+          const displayCode = extracted[0] || rejoinSpacedHyphens(rawText);
+          const detectedQty = extractLabelQty(rawText) || bestResult.detectedQty;
+          const matches = findTopOcrMatches(displayCode || rawText, OcrEngine.mode, 1);
           const matchScore = matches[0]?.score || 0;
-          if (matchScore > (bestResult.matchScore || 0) || (!bestResult.displayCode && rawText)) {
-            bestResult = { text: rawText, displayCode: extracted[0] || rawText, score: matchScore, matchScore, canvas: softCanvas, deg: bestResult.deg };
+          const patternBonus = hasStrongProductCodePattern(rawText) ? 20 : 0;
+          const totalScore = matchScore + patternBonus + (extracted.length > 0 ? 5 : 0);
+          if (totalScore > bestResult.score || (!bestResult.displayCode && displayCode)) {
+            bestResult = { text: rawText, displayCode, detectedQty, score: totalScore, matchScore, canvas: softCanvas, deg: bestResult.deg };
           }
         }
 
         OcrEngine.lastRotationDeg = bestResult.deg;
+        OcrEngine.lastDetectedQty = bestResult.detectedQty || 0;
         if (bestResult.canvas) {
           previewCanvas.width = bestResult.canvas.width;
           previewCanvas.height = bestResult.canvas.height;
@@ -6283,8 +6322,9 @@
         }
 
         const finalDisplay = bestResult.displayCode || bestResult.text;
+        const qtyTag = OcrEngine.lastDetectedQty > 0 ? ` · 수량 ${OcrEngine.lastDetectedQty}` : "";
         progressEl.textContent = finalDisplay
-          ? `인식 완료 (${bestResult.deg}°): ${finalDisplay}`
+          ? `인식 완료 (${bestResult.deg}°): ${finalDisplay}${qtyTag}`
           : "인식된 글자가 없습니다 (더 가까이 맞추거나 1.6x 줌 사용)";
 
         const inputEl = document.getElementById("scanRecognizedInput");
@@ -6389,6 +6429,20 @@
           });
           actions.appendChild(btnPlus1);
 
+          if (OcrEngine.lastDetectedQty > 1) {
+            const detQty = OcrEngine.lastDetectedQty;
+            const btnLabelQty = document.createElement("button");
+            btnLabelQty.type = "button";
+            btnLabelQty.className = "flex-1 min-h-[36px] rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold";
+            btnLabelQty.textContent = `+${detQty} (라벨수량)`;
+            btnLabelQty.addEventListener("click", () => {
+              addInboundQtyWithUndo(it, detQty);
+              playScanBeep(true);
+              renderScanCandidates(document.getElementById("scanRecognizedInput").value);
+            });
+            actions.appendChild(btnLabelQty);
+          }
+
           const remain = roundNum((Number(it.expectedQty) || 0) - (Number(it.receivedQty) || 0));
           if (remain > 0) {
             const btnMatch = document.createElement("button");
@@ -6418,14 +6472,15 @@
           const btnAdd = document.createElement("button");
           btnAdd.type = "button";
           btnAdd.className = "flex-1 min-h-[36px] rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-extrabold";
-          btnAdd.textContent = "+ 입고 리스트에 추가 (+1)";
+          const addQtyVal = OcrEngine.lastDetectedQty > 1 ? OcrEngine.lastDetectedQty : 1;
+          btnAdd.textContent = addQtyVal > 1 ? `+ 입고 추가 (+${addQtyVal} 라벨수량)` : "+ 입고 리스트에 추가 (+1)";
           btnAdd.addEventListener("click", () => {
             upsertInboundFromMasterOrManual({
               code: it.code,
               name: it.name,
               spec: it.spec || "",
               expectedQty: 0,
-              addReceivedQty: 1,
+              addReceivedQty: addQtyVal,
               isUnplanned: true
             });
             playScanBeep(true);
